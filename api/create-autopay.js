@@ -34,18 +34,21 @@ module.exports = async function handler(req, res) {
 
     const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
 
-    // 1. Create (or reuse) unique Razorpay Customer for this user
+    // 1. Create unique Razorpay Customer per loan/mandate so existing customer errors never block setup
+    const cleanPhone = String(contact || '').replace(/[^0-9]/g, '').slice(-10);
+    const uniqueEmail = `loan_${String(applicationId || loanKey).toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now().toString().slice(-4)}@fintrustindia.in`;
     const custRes = await fetch('https://api.razorpay.com/v1/customers', {
       method: 'POST',
       headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: String(name || userId || 'FinTrust Customer').slice(0, 50),
-        email: String(email || `${userId || 'customer'}@fintrustindia.in`).trim(),
-        contact: String(contact || '').replace(/[^0-9]/g, '').slice(-10) || undefined,
+        email: uniqueEmail,
+        contact: cleanPhone || undefined,
         fail_existing: 0,
         notes: {
           user_id: String(userId || ''),
-          loan_id: String(applicationId || '')
+          loan_id: String(applicationId || ''),
+          real_email: String(email || '').trim()
         }
       })
     });
