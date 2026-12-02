@@ -1,20 +1,13 @@
 // Vercel Serverless Function: POST /api/create-autopay
-// Creates a Razorpay Customer + Recurring Mandate Order (UPI AutoPay / eNACH)
-// Environment Variables required in Vercel:
-//   RAZORPAY_KEY_ID     (e.g. rzp_test_... or rzp_live_...)
-//   RAZORPAY_KEY_SECRET (your Razorpay Key Secret)
+// Creates a dedicated Razorpay Customer + Recurring Mandate Order per user/loan
 
 module.exports = async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method Not Allowed' });
-  }
+  if (req.method === 'OPTIONS') return res.status(200).end();
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
 
   const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
   const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
@@ -32,7 +25,7 @@ module.exports = async function handler(req, res) {
       email,
       contact,
       maxAmount,
-      method = 'upi' // 'upi' (UPI AutoPay) or 'emandate' (eNACH)
+      method = 'upi'
     } = body;
 
     if (!loanKey || !applicationId) {
@@ -41,16 +34,13 @@ module.exports = async function handler(req, res) {
 
     const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
 
-    // 1. Create (or reuse) Razorpay Customer
+    // 1. Create (or reuse) unique Razorpay Customer for this user
     const custRes = await fetch('https://api.razorpay.com/v1/customers', {
       method: 'POST',
-      headers: {
-        'Authorization': authHeader,
-        'Content-Type': 'application/json'
-      },
+      headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: String(name || userId || 'FinTrust Customer').slice(0, 50),
-        email: String(email || 'customer@fintrustindia.in').trim(),
+        email: String(email || `${userId || 'customer'}@fintrustindia.in`).trim(),
         contact: String(contact || '').replace(/[^0-9]/g, '').slice(-10) || undefined,
         fail_existing: 0,
         notes: {
@@ -68,24 +58,15 @@ module.exports = async function handler(req, res) {
     }
 
     // 2. Create Razorpay Mandate Registration Order
-    // Note: For UPI AutoPay / eNACH registration, initial auth amount can be ₹0 (0 paise) or ₹1 (100 paise)
     const maxAmtPaise = Math.max(10000, Math.round((Number(maxAmount) || 50000) * 100));
-    const expireAt = Math.floor(Date.now() / 1000) + (365 * 2 * 24 * 60 * 60); // 2 years validity
+    const expireAt = Math.floor(Date.now() / 1000) + (365 * 2 * 24 * 60 * 60);
 
     const tokenPayload = method === 'emandate'
-      ? {
-          max_amount: maxAmtPaise,
-          expire_at: expireAt,
-          auth_type: 'netbanking'
-        }
-      : {
-          max_amount: maxAmtPaise,
-          expire_at: expireAt,
-          frequency: 'as_presented'
-        };
+      ? { max_amount: maxAmtPaise, expire_at: expireAt, auth_type: 'netbanking' }
+      : { max_amount: maxAmtPaise, expire_at: expireAt, frequency: 'as_presented' };
 
     const orderPayload = {
-      amount: method === 'emandate' ? 0 : 100, // ₹0 for eNACH, ₹1 (100 paise) auth for UPI AutoPay
+      amount: method === 'emandate' ? 0 : 100,
       currency: 'INR',
       method: method === 'emandate' ? 'emandate' : 'upi',
       customer_id: custData.id,
@@ -100,10 +81,7 @@ module.exports = async function handler(req, res) {
 
     const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
-      headers: {
-        'Authorization': authHeader,
-        'Content-Type': 'application/json'
-      },
+      headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
       body: JSON.stringify(orderPayload)
     });
     const orderData = await orderRes.json();
