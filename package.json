@@ -1,0 +1,7 @@
+{
+  "name": "fintrust-autopay-vercel",
+  "version": "1.0.0",
+  "description": "Free Vercel Serverless Backend for FinTrust Razorpay AutoPay (UPI AutoPay / eNACH)",
+  "private": true,
+  "dependencies": {}
+}
