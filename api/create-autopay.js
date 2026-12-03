@@ -81,7 +81,7 @@ export default async function handler(req, res) {
       method: "POST",
       headers: { Authorization: authHeader, "Content-Type": "application/json" },
       body: JSON.stringify({
-        amount: 0,
+        amount: method === "emandate" ? 0 : 100,
         currency: "INR",
         method: method === "emandate" ? "emandate" : "upi",
         customer_id: customer.id,
