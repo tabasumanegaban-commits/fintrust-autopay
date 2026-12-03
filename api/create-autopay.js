@@ -29,24 +29,42 @@ export default async function handler(req, res) {
 
     const authHeader = "Basic " + Buffer.from(`${keyId}:${keySecret}`).toString("base64");
     const amtPaise = Math.round(Number(repaymentAmount) * 100);
+    const cleanPhone = String(contact || "").replace(/[^0-9]/g, "").slice(-10);
+    const cleanEmail = (email || "customer@fintrustindia.in").trim().toLowerCase();
 
-    // 1. Create or reuse Razorpay Customer
+    // 1. Create or reuse existing Razorpay Customer (fail_existing: "0")
     const custResp = await fetch("https://api.razorpay.com/v1/customers", {
       method: "POST",
       headers: { Authorization: authHeader, "Content-Type": "application/json" },
       body: JSON.stringify({
         name: name || "FinTrust Customer",
-        email: email || "customer@fintrustindia.in",
-        contact: String(contact || "").replace(/[^0-9]/g, "").slice(-10),
-        fail_existing: 0
+        email: cleanEmail,
+        contact: cleanPhone,
+        fail_existing: "0"
       })
     });
-    const customer = await custResp.json();
+
+    let customer = await custResp.json();
+
+    // Fallback: jodi still "already exists" bole, existing customer list theke khunje nebe
     if (!custResp.ok || !customer.id) {
-      return res.status(400).json({ error: customer?.error?.description || "Customer creation failed" });
+      const listResp = await fetch("https://api.razorpay.com/v1/customers?count=100", {
+        headers: { Authorization: authHeader }
+      });
+      const listData = await listResp.json();
+      const found = (listData.items || []).find(
+        (c) =>
+          (cleanPhone && String(c.contact || "").endsWith(cleanPhone)) ||
+          (cleanEmail && String(c.email || "").toLowerCase() === cleanEmail)
+      );
+      if (found && found.id) {
+        customer = found;
+      } else {
+        return res.status(400).json({ error: customer?.error?.description || "Customer creation failed" });
+      }
     }
 
-    // Due date theke +30 din buffer rekhe mandate expiry set kora hocche
+    // Due date-er +30 din buffer rekhe mandate expiry
     const dueTs = Math.floor(new Date(`${dueDate}T23:59:59+05:30`).getTime() / 1000);
     const expireAt = Math.max(dueTs + 30 * 86400, Math.floor(Date.now() / 1000) + 90 * 86400);
 
@@ -63,7 +81,7 @@ export default async function handler(req, res) {
       method: "POST",
       headers: { Authorization: authHeader, "Content-Type": "application/json" },
       body: JSON.stringify({
-        amount: 0, // Mandate auth (₹0 / ₹1 auto-handled by Razorpay)
+        amount: 0,
         currency: "INR",
         method: method === "emandate" ? "emandate" : "upi",
         customer_id: customer.id,
