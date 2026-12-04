@@ -1,0 +1,16 @@
+{
+  "rules": {
+    ".read": true,
+    ".write": true,
+    "otp_verifications": {
+      ".read": false,
+      ".write": true
+    },
+    "admin_config": {
+      "password": {
+        ".read": true,
+        ".write": true
+      }
+    }
+  }
+}

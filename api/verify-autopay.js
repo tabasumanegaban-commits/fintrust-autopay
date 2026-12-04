@@ -1,5 +1,5 @@
 // Vercel Serverless Function: POST /api/verify-autopay
-// Verifies Razorpay HMAC-SHA256 signature, fetches token_id from Razorpay, and updates Firebase
+// Verifies HMAC-SHA256 signature, fetches permanent token_id, and locks AutoPay per Loan ID in Firebase
 
 const crypto = require('crypto');
 
@@ -25,6 +25,8 @@ module.exports = async function handler(req, res) {
       loanKey,
       applicationId,
       customer_id,
+      dueDate,
+      repaymentAmount,
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature
@@ -34,7 +36,6 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: 'Missing required verification parameters.' });
     }
 
-    // 1. Verify HMAC-SHA256 signature
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
@@ -44,12 +45,11 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: 'Invalid Razorpay signature! Verification failed.' });
     }
 
-    // 2. Fetch Payment details from Razorpay to get the permanent recurring token_id
     const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
     let tokenId = '';
+
     try {
       const payRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpay_payment_id)}`, {
-        method: 'GET',
         headers: { 'Authorization': authHeader }
       });
       if (payRes.ok) {
@@ -58,11 +58,9 @@ module.exports = async function handler(req, res) {
       }
     } catch (e) {}
 
-    // Fallback: fetch latest token for this customer if payment didn't return token_id yet
     if (!tokenId && customer_id) {
       try {
         const tokRes = await fetch(`https://api.razorpay.com/v1/customers/${encodeURIComponent(customer_id)}/tokens`, {
-          method: 'GET',
           headers: { 'Authorization': authHeader }
         });
         if (tokRes.ok) {
@@ -74,7 +72,6 @@ module.exports = async function handler(req, res) {
       } catch (e) {}
     }
 
-    // 3. Update Firebase Realtime Database
     const nowStr = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
     const fbPayload = {
       autopayCompleted: true,
@@ -83,8 +80,12 @@ module.exports = async function handler(req, res) {
       autopayRazorpayOrderId: razorpay_order_id,
       autopayRazorpayCustomerId: customer_id || '',
       autopayRazorpayTokenId: tokenId,
+      autopayScheduledDate: dueDate || '',
+      autopayScheduledAmount: Number(repaymentAmount || 0),
+      autopayBounceCount: 0,
+      autopayRetryDate: '',
       autopayCompletedAt: nowStr,
-      adminNote: `AutoPay verified via Razorpay API (${razorpay_payment_id}) for Loan ${applicationId || loanKey}. Ready for final disbursal.`
+      adminNote: `AutoPay verified (${razorpay_payment_id}) for Loan ${applicationId || loanKey}. Scheduled ₹${Number(repaymentAmount || 0)} on ${dueDate || 'Due Date'}.`
     };
 
     const fbRes = await fetch(`${firebaseDbUrl}/loan_applications/${encodeURIComponent(loanKey)}.json`, {

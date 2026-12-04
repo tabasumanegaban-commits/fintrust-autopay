@@ -1,7 +1,7 @@
 {
   "name": "fintrust-autopay-vercel",
-  "version": "2.0.0",
-  "description": "Free Vercel Serverless Backend for FinTrust Razorpay AutoPay (Setup, Cancel & Due-Date Auto-Debit)",
+  "version": "3.0.0",
+  "description": "FinTrust Razorpay AutoPay v3: Setup, Verify, Cancel, Webhook, Bounce Retry, Manual Debit, Pre-Debit Alerts, Auto Late-Fee & OTP",
   "private": true,
   "dependencies": {}
 }
