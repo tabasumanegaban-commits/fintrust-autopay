@@ -1,5 +1,5 @@
 // Vercel Serverless Function: POST /api/webhook
-// Razorpay Official Webhook: handles payment.captured, payment.failed (bounce + retry), token.cancelled
+// Razorpay Official Webhook: handles payment.captured (actual debit success), payment.failed (bounce + retry), token.cancelled
 
 const crypto = require('crypto');
 
@@ -63,33 +63,67 @@ module.exports = async function handler(req, res) {
     const loan = await loanRes.json();
     if (!loan) return res.status(200).json({ received: true, note: 'Loan not found' });
 
-    // 1. Payment Captured (Auto-settle even if browser was closed)
-    if (event === 'payment.captured' && payment) {
+    // 1. Payment Captured (Money ACTUALLY debited from customer bank)
+    if (event === 'payment.captured' && payment && loan.status === 'Disbursed') {
       const amtInr = Math.round(Number(payment.amount || 0) / 100);
+      // Ignore ₹1 mandate auth payment (amtInr >= 10) and prevent duplicate settlement
       if (loan.lastAutoDebitPaymentId !== payment.id && amtInr >= 10) {
         const totalInst = (loan.tenureUnit || 'Months') === 'Days' ? 1 : Number(loan.tenureValue || loan.tenure || 12);
         const newPaid = Number(loan.emisPaid || 0) + 1;
         const isClosed = newPaid >= totalInst;
+        const dueStr = String(loan.dueDate || loan.autopayScheduledDate || '').trim();
+
+        const patchBody = {
+          emisPaid: newPaid,
+          status: isClosed ? 'Closed' : 'Disbursed',
+          ...(isClosed ? { closedAt: new Date().toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' }) } : {}),
+          lateFee: 0,
+          autopayBounceCharge: 0,
+          autopayRetryDate: '',
+          preDebitAlertText: '',
+          pendingAutoDebitPaymentId: '',
+          lastAutoDebitDate: todayIST,
+          lastAutoDebitPaymentId: payment.id,
+          lastAutoDebitStatus: 'SUCCESS',
+          lastPaymentMode: 'Razorpay AutoPay (Captured)',
+          lastPaymentInfo: `Confirmed ₹${amtInr.toLocaleString('en-IN')} via Razorpay AutoPay [${payment.id}]`,
+          adminNote: `AutoPay payment captured on ${nowStr} (${payment.id}).`
+        };
+
+        if (!isClosed && (loan.tenureUnit || 'Months') === 'Months' && dueStr) {
+          const nextDue = new Date(`${dueStr}T00:00:00+05:30`);
+          nextDue.setMonth(nextDue.getMonth() + 1);
+          patchBody.dueDate = nextDue.toISOString().slice(0, 10);
+          patchBody.autopayScheduledDate = patchBody.dueDate;
+        }
+
         await fetch(`${firebaseDbUrl}/loan_applications/${encodeURIComponent(loanKey)}.json`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchBody)
+        });
+
+        await fetch(`${firebaseDbUrl}/emi_receipts/${encodeURIComponent(loanKey)}.json`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            emisPaid: newPaid,
-            status: isClosed ? 'Closed' : 'Disbursed',
-            lateFee: 0,
-            autopayBounceCharge: 0,
-            autopayRetryDate: '',
-            lastAutoDebitDate: todayIST,
-            lastAutoDebitPaymentId: payment.id,
-            lastAutoDebitStatus: 'SUCCESS',
-            lastPaymentMode: 'Razorpay Webhook Captured',
-            lastPaymentInfo: `Confirmed ₹${amtInr.toLocaleString('en-IN')} via Razorpay Webhook [${payment.id}]`
+            receiptNo: 'RCPT-' + Math.floor(100000 + Math.random() * 900000),
+            loanKey,
+            applicationId: loan.applicationId || loanKey,
+            userId: loan.userId || '',
+            borrowerName: loan.fullName || '',
+            installmentNo: newPaid,
+            amount: amtInr,
+            paymentId: payment.id,
+            mode: 'Razorpay AutoPay (Captured)',
+            date: todayIST,
+            timestamp: nowStr
           })
         });
       }
     }
 
-    // 2. Payment Failed (Auto-Debit Bounce -> Bounce Charge + Auto-Retry +2 days)
+    // 2. Payment Failed (Auto-Debit Bounce -> Bounce Charge + Auto-Retry)
     if (event === 'payment.failed' && payment && loan.status === 'Disbursed') {
       const cfgRes = await fetch(`${firebaseDbUrl}/admin_config/autopaySettings.json`);
       const cfg = (await cfgRes.json()) || {};
@@ -105,6 +139,7 @@ module.exports = async function handler(req, res) {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          pendingAutoDebitPaymentId: '',
           autopayBounceCount: newBounceCount,
           autopayBounceCharge: newBounceCharge,
           autopayLastBounceReason: payment.error_description || 'Insufficient balance / Bank declined',

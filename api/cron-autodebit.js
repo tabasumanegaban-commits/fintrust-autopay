@@ -1,6 +1,6 @@
 // Vercel Cron Job: GET /api/cron-autodebit (Runs daily at 9:00 AM IST)
 // 1) 24-Hour RBI Pre-Debit Alerts for tomorrow's due dates
-// 2) Exact Due-Date Auto-Debit + Bounce Auto-Retry (strictly per Loan ID & Disbursed only)
+// 2) Exact Due-Date Auto-Debit Initiation (Loan closes ONLY on Razorpay payment.captured webhook)
 // 3) Daily Automated Late-Fee accrual for overdue loans
 
 function computeInstallment(loan) {
@@ -50,7 +50,7 @@ module.exports = async function handler(req, res) {
   const summary = {
     dateIST: todayIST,
     preDebitAlerts: [],
-    debited: [],
+    initiated: [],
     bounced: [],
     lateFeesApplied: []
   };
@@ -80,9 +80,7 @@ module.exports = async function handler(req, res) {
       const dueStr = String(loan.dueDate || loan.autopayScheduledDate || '').trim();
       const totalDueAmt = calc.installment + Number(loan.lateFee || 0) + Number(loan.autopayBounceCharge || 0);
 
-      // -----------------------------------------------------------
       // 1. 24-HOUR RBI PRE-DEBIT ALERT (Due Tomorrow)
-      // -----------------------------------------------------------
       if (
         loan.autopayCompleted &&
         loan.autopayStatus !== 'Cancelled' &&
@@ -100,9 +98,7 @@ module.exports = async function handler(req, res) {
         summary.preDebitAlerts.push({ loanKey, applicationId: loan.applicationId, amount: totalDueAmt, dueDate: tomorrowIST });
       }
 
-      // -----------------------------------------------------------
-      // 2. EXACT DUE-DATE AUTO-DEBIT OR BOUNCE RETRY
-      // -----------------------------------------------------------
+      // 2. EXACT DUE-DATE AUTO-DEBIT INITIATION (DO NOT CLOSE LOAN HERE)
       const isDueToday = dueStr === todayIST;
       const isRetryToday = String(loan.autopayRetryDate || '').trim() === todayIST;
 
@@ -153,60 +149,24 @@ module.exports = async function handler(req, res) {
           const payId = recData.razorpay_payment_id || recData.id || '';
 
           if (recRes.ok && payId) {
-            const newPaid = Number(loan.emisPaid || 0) + 1;
-            const isClosed = newPaid >= calc.totalInstallments;
-            const patchBody = {
-              emisPaid: newPaid,
-              status: isClosed ? 'Closed' : 'Disbursed',
-              lateFee: 0,
-              autopayBounceCharge: 0,
-              autopayRetryDate: '',
-              preDebitAlertText: '',
-              lastAutoDebitDate: todayIST,
-              lastAutoDebitPaymentId: payId,
-              lastAutoDebitStatus: 'SUCCESS',
-              lastPaymentMode: 'Razorpay AutoPay (Auto-Debit)',
-              lastPaymentInfo: `Auto-Debited ₹${totalDueAmt.toLocaleString('en-IN')} on ${todayIST} [${payId}]`,
-              adminNote: `AutoPay auto-debit succeeded on ${nowStr} (${payId}).`
-            };
-
-            if (!isClosed && (loan.tenureUnit || 'Months') === 'Months' && dueStr) {
-              const nextDue = new Date(`${dueStr}T00:00:00+05:30`);
-              nextDue.setMonth(nextDue.getMonth() + 1);
-              patchBody.dueDate = nextDue.toISOString().slice(0, 10);
-              patchBody.autopayScheduledDate = patchBody.dueDate;
-            }
-
+            // ONLY mark as PROCESSING. Actual closure happens in webhook.js on payment.captured!
             await fetch(`${firebaseDbUrl}/loan_applications/${encodeURIComponent(loanKey)}.json`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(patchBody)
-            });
-
-            await fetch(`${firebaseDbUrl}/emi_receipts/${encodeURIComponent(loanKey)}.json`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                receiptNo: 'RCPT-' + Math.floor(100000 + Math.random() * 900000),
-                loanKey,
-                applicationId: loan.applicationId || loanKey,
-                userId: loan.userId || '',
-                borrowerName: loan.fullName || '',
-                installmentNo: newPaid,
-                amount: totalDueAmt,
-                paymentId: payId,
-                mode: 'Razorpay AutoPay (Auto-Debit)',
-                date: todayIST,
-                timestamp: nowStr
+                lastAutoDebitDate: todayIST,
+                pendingAutoDebitPaymentId: payId,
+                lastAutoDebitStatus: 'PROCESSING',
+                autopayRetryDate: '',
+                adminNote: `AutoPay debit of ₹${totalDueAmt.toLocaleString('en-IN')} initiated on ${nowStr} (${payId}). Awaiting bank confirmation.`
               })
             });
 
-            summary.debited.push({ loanKey, applicationId: loan.applicationId, amount: totalDueAmt, paymentId: payId });
+            summary.initiated.push({ loanKey, applicationId: loan.applicationId, amount: totalDueAmt, paymentId: payId });
           } else {
             throw new Error(recData?.error?.description || 'Bank declined auto-debit');
           }
         } catch (debitErr) {
-          // Handle Auto-Debit Bounce + Auto-Retry
           const newBounceCount = Number(loan.autopayBounceCount || 0) + 1;
           const newBounceCharge = Number(loan.autopayBounceCharge || 0) + bounceChargePerFail;
           const nextRetry = newBounceCount <= maxRetries ? addDaysToStr(todayIST, retryDays) : '';
@@ -228,9 +188,7 @@ module.exports = async function handler(req, res) {
         }
       }
 
-      // -----------------------------------------------------------
       // 3. DAILY AUTO LATE-FEE FOR OVERDUE LOANS
-      // -----------------------------------------------------------
       if (lateFeeEnabled && dailyLateFee > 0 && dueStr && loan.lastAutoLateFeeDate !== todayIST) {
         const diffDays = Math.floor((new Date(`${todayIST}T00:00:00+05:30`) - new Date(`${dueStr}T00:00:00+05:30`)) / 86400000);
         if (diffDays > graceDays) {

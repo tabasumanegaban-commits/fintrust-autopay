@@ -1,5 +1,5 @@
 // Vercel Serverless Function: POST /api/trigger-autodebit
-// Admin 1-Click Manual Auto-Debit for a specific Loan ID
+// Admin 1-Click Manual Auto-Debit Initiation (Loan closes ONLY on Razorpay payment.captured webhook)
 
 function computeInstallment(loan) {
   const P = Number(loan.amount) || 0;
@@ -81,7 +81,7 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: ordData?.error?.description || 'Order creation failed' });
     }
 
-    // 2. Recurring Debit
+    // 2. Initiate Recurring Debit
     const recRes = await fetch('https://api.razorpay.com/v1/payments/create/recurring', {
       method: 'POST',
       headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
@@ -105,50 +105,16 @@ module.exports = async function handler(req, res) {
       return res.status(400).json({ error: recData?.error?.description || 'Auto-Debit failed on bank/Razorpay.' });
     }
 
-    // 3. Update Firebase & save individual receipt
-    const newPaid = Number(loan.emisPaid || 0) + 1;
-    const isClosed = newPaid >= calc.totalInstallments;
-    const patchBody = {
-      emisPaid: newPaid,
-      status: isClosed ? 'Closed' : 'Disbursed',
-      lateFee: 0,
-      autopayBounceCharge: 0,
-      autopayRetryDate: '',
-      lastAutoDebitDate: todayIST,
-      lastAutoDebitPaymentId: payId,
-      lastAutoDebitStatus: 'SUCCESS',
-      lastPaymentMode: 'Razorpay AutoPay (Admin Triggered)',
-      lastPaymentInfo: `Auto-Debited ₹${debitAmount.toLocaleString('en-IN')} on ${todayIST} [${payId}]`,
-      adminNote: `Manual Auto-Debit ₹${debitAmount} succeeded on ${nowStr} (${payId}).`
-    };
-    if (!isClosed && (loan.tenureUnit || 'Months') === 'Months' && loan.dueDate) {
-      const nextDue = new Date(`${loan.dueDate}T00:00:00+05:30`);
-      nextDue.setMonth(nextDue.getMonth() + 1);
-      patchBody.dueDate = nextDue.toISOString().slice(0, 10);
-      patchBody.autopayScheduledDate = patchBody.dueDate;
-    }
-
+    // 3. Mark as PROCESSING only (Wait for Razorpay payment.captured webhook to close loan)
     await fetch(`${firebaseDbUrl}/loan_applications/${encodeURIComponent(loanKey)}.json`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patchBody)
-    });
-
-    await fetch(`${firebaseDbUrl}/emi_receipts/${encodeURIComponent(loanKey)}.json`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        receiptNo: 'RCPT-' + Math.floor(100000 + Math.random() * 900000),
-        loanKey,
-        applicationId: loan.applicationId || loanKey,
-        userId: loan.userId || '',
-        borrowerName: loan.fullName || '',
-        installmentNo: newPaid,
-        amount: debitAmount,
-        paymentId: payId,
-        mode: 'Razorpay AutoPay (Admin Trigger)',
-        date: todayIST,
-        timestamp: nowStr
+        lastAutoDebitDate: todayIST,
+        pendingAutoDebitPaymentId: payId,
+        lastAutoDebitStatus: 'PROCESSING',
+        autopayRetryDate: '',
+        adminNote: `Manual Auto-Debit ₹${debitAmount} initiated on ${nowStr} (${payId}). Waiting for bank confirmation.`
       })
     });
 
@@ -156,8 +122,8 @@ module.exports = async function handler(req, res) {
       success: true,
       paymentId: payId,
       amount: debitAmount,
-      emisPaid: newPaid,
-      status: patchBody.status
+      status: 'PROCESSING',
+      message: 'Debit request sent to bank. Loan will auto-update once payment is captured.'
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Internal Server Error' });
